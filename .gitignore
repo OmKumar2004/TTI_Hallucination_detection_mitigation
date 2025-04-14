@@ -1,0 +1,23 @@
+# Data and model artefacts
+data/
+checkpoints/
+*.pt
+*.safetensors
+*.ckpt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Secrets
+.env

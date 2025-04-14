@@ -1,0 +1,15 @@
+# Environment for LoRA fine-tuning (notebooks/02) and data preparation (scripts/).
+torch>=2.0
+torchvision
+diffusers>=0.20
+transformers>=4.30
+peft>=0.6
+accelerate
+safetensors
+datasets
+tqdm
+numpy
+pillow
+opencv-python
+ipython
+jupyter
