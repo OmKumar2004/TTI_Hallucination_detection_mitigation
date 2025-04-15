@@ -88,7 +88,7 @@ at 16×16 and 32×32. The loss penalises the attention that does **not** go to t
 
 $$
 G^{(l)}(x,y) = \sum_{t \in C} A^{(l)}(x,y,t), \qquad
-\mathcal{L}_{\text{ground}} = \frac{1}{L}\sum_{l} \operatorname{mean}_{x,y}\big(1 - G^{(l)}\big), \qquad
+\mathcal{L}_{\text{ground}} = \frac{1}{L}\sum_{l} \mathrm{mean}_{x,y}\big(1 - G^{(l)}\big), \qquad
 \mathcal{L} = \lVert \hat{\epsilon}_\theta(z_t, t, c) - \epsilon \rVert_2^2 + \lambda\,\mathcal{L}_{\text{ground}}
 $$
 
@@ -105,7 +105,7 @@ cross-attention projections are trained. The rest of the model stays frozen:
 | Data | Flickr30k image–caption pairs (subset, preprocessed to 512×512) |
 
 > **Why the loss acts on attention, not on the prediction.** Masking the U-Net prediction with
-> $M = 1 - \operatorname{clip}(\sum_t \operatorname{softmax}_t A, 0, 1)$ does not work: a softmax summed over all of its tokens is
+> $M = 1 - \mathrm{clip}(\sum_t \mathrm{softmax}_t A, 0, 1)$ does not work: a softmax summed over all of its tokens is
 > exactly 1, so the mask is identically zero. Even with a non-trivial mask, shrinking the predicted noise would fight the
 > denoising target. The [report](docs/report.pdf) discusses this in more detail.
 
