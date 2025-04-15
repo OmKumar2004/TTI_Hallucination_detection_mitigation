@@ -1,0 +1,390 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\graphicspath{{../../assets/detection/}}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\newcommand{\content}{\mathcal{C}}
+
+\title{Hallucination Detection and Mitigation in Text-to-Image Diffusion Models\\[4pt]
+\large Cross-Attention Grounding Maps and a Grounding-Aware LoRA Objective}
+\author{Om Kumar\\
+Indian Institute of Technology Jodhpur}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Text-to-image (T2I) diffusion models produce fluent, photorealistic images that often do not match their prompt:
+objects go missing, attributes bind to the wrong object, counts are wrong, and content appears that the prompt never
+asked for. We study these failures in Stable Diffusion v1.4 through its cross-attention layers. For detection, we
+aggregate the cross-attention probabilities over layers and denoising steps into per-token spatial maps and into a
+\emph{grounding field} $G(x,y)$, the share of attention at each location that goes to the prompt's content words. This
+signal comes from the model itself, with no external detector, VQA model or human annotation. Qualitatively, the maps
+localise several characteristic failures: attribute leakage, object omission, counting errors, garbled text and the
+collapse of rare object combinations. For mitigation, we propose a grounding loss that penalises attention not spent on
+content tokens. It is added to the denoising objective while LoRA adapters on the cross-attention projections are
+fine-tuned. Demonstrating a reduction in hallucination with this objective requires extensive fine-tuning at scale, and
+we describe the evaluation protocol for doing so.
+\end{abstract}
+
+\section{Introduction}
+
+Latent diffusion models such as Stable Diffusion~\cite{rombach2022ldm} generate an image by iteratively denoising a
+latent variable, conditioned on a text embedding through cross-attention. Their outputs are visually convincing, but
+they frequently fail to reflect the prompt. The term \emph{hallucination} has been borrowed from natural language
+generation to describe such failures, although its definition varies considerably across the
+literature~\cite{maleki2024misnomer}. For T2I models, Lim et al.~\cite{lim2024factual} observe that diffusion models
+``often generate factually inconsistent images, failing to accurately reflect the factual information and common sense
+conveyed by the input text prompts.''
+
+This report makes three contributions:
+\begin{enumerate}
+  \item A working taxonomy of T2I hallucinations, with an account of where they come from in diffusion models (\S\ref{sec:taxonomy}--\ref{sec:causes}).
+  \item A detection method based on cross-attention grounding, together with qualitative results on Stable Diffusion v1.4 (\S\ref{sec:detection}--\ref{sec:results}).
+  \item A mitigation objective that fine-tunes the cross-attention projections with LoRA~\cite{hu2021lora} under a grounding loss, plus an evaluation protocol (\S\ref{sec:mitigation}--\ref{sec:evaluation}).
+\end{enumerate}
+
+The detection component builds directly on prior work that interprets diffusion models through their cross-attention
+maps~\cite{hertz2022p2p,tang2022daam}. Our additions are the grounding field over content tokens and its use as a
+training signal. The code is available at
+\url{https://github.com/OmKumar2004/TTI_Hallucination_detection_mitigation}.
+
+\section{Related Work}
+
+\paragraph{Diffusion models and conditioning.}
+Denoising diffusion probabilistic models~\cite{ho2020ddpm} learn to reverse a fixed Gaussian noising process. Latent
+diffusion~\cite{rombach2022ldm} runs this process in the latent space of an autoencoder and injects text through
+cross-attention between U-Net features and the token embeddings of a frozen text encoder. Classifier-free
+guidance~\cite{ho2022cfg} strengthens adherence to the prompt by extrapolating between conditional and unconditional
+predictions.
+
+\paragraph{Cross-attention as an explanation.}
+Prompt-to-Prompt~\cite{hertz2022p2p} shows that cross-attention maps determine the spatial layout of each word and
+edits images by manipulating them. DAAM~\cite{tang2022daam} aggregates the same maps across layers and timesteps into
+per-word attribution heatmaps. Attend-and-Excite~\cite{chefer2023attend} identifies \emph{catastrophic neglect}, where
+a subject token receives little attention and is omitted from the image. It fixes this at inference time by
+optimising the latent so that each subject token reaches a high maximum attention.
+
+\paragraph{Hallucination in T2I models.}
+Lim et al.~\cite{lim2024factual} categorise factual image hallucinations and correct them by retrieving factual
+reference images and using them for editing or conditioning. Qin et al.~\cite{qin2024scenegraph} evaluate
+hallucination automatically by building a scene graph of the prompt and checking each element with LLM-driven question
+answering. Aithal et al.~\cite{aithal2024modeinterp} explain one mechanism of hallucination, \emph{mode
+interpolation} between nearby modes of the training distribution. They also show that the variance of the predicted
+sample over the final steps of the reverse trajectory detects these samples, which lets them remove over 95\% of
+hallucinations at generation time while keeping 96\% of in-support samples.
+
+\section{A Taxonomy of T2I Hallucinations}
+\label{sec:taxonomy}
+
+We distinguish the following categories. Each is illustrated in \S\ref{sec:results}.
+\begin{itemize}
+  \item \textbf{Object omission}: an entity named in the prompt does not appear, for example the eagle in ``an elephant standing on top of a flying eagle''.
+  \item \textbf{Spurious addition}: content appears that the prompt did not request and that is not a reasonable completion of the scene.
+  \item \textbf{Attribute errors}: an attribute is missing or bound to the wrong entity. For example, in ``a green fire under a blue sky'' the sky turns green.
+  \item \textbf{Relation errors}: the requested spatial or semantic relation between objects is not realised, for example ``on top of''.
+  \item \textbf{Counting errors}: the number of instances differs from the requested number.
+  \item \textbf{Text-rendering errors}: requested strings are rendered as pseudo-text.
+\end{itemize}
+From the perspective of attention-based detection, these reduce to two observable symptoms:
+(i)~a content token whose attention is weak, diffuse, or concentrated on the wrong region (omission, attribute,
+relation and counting errors); and (ii)~image regions to which no content token attends (candidate spurious
+additions).
+
+\section{Why T2I Diffusion Models Hallucinate}
+\label{sec:causes}
+
+\paragraph{Weak or entangled text conditioning.}
+The prompt reaches the U-Net only through cross-attention to a fixed-length sequence of text-encoder embeddings.
+Attributes and counts must be bound to the right spatial regions through this interface. When the text representation
+entangles words (``green'' with ``sky'' rather than with ``fire''), or when a token receives little attention
+(neglect~\cite{chefer2023attend}), the corresponding content is misplaced or dropped. Counting and spelling are
+particularly poorly supported. In our examples, number words and quoted strings receive no localised attention at all.
+
+\paragraph{Priors and mode interpolation.}
+Training captions describe only part of each image, so the model learns strong priors for completing a scene. When
+the prompt underdetermines a region, the region is filled from these priors. When the prompt asks for a combination
+that is rare in the training data, samples can fall between modes of the learned distribution and produce artifacts
+that appear in no training image~\cite{aithal2024modeinterp}, or they collapse onto a familiar nearby mode. In our
+examples, a ``pirate ship'' becomes a wooden seat.
+
+\paragraph{Sampling and guidance.}
+Generation starts from Gaussian noise, and the early denoising steps fix the coarse layout. A layout that is
+inconsistent with the prompt is hard to undo later. Classifier-free guidance~\cite{ho2022cfg} trades diversity for
+prompt adherence, but even at high guidance scales it cannot recover a token that the cross-attention never attends to.
+
+\paragraph{GANs, briefly.}
+GAN-based T2I generators suffer from analogous problems for different reasons. The generator need not cover every
+mode of the data distribution (mode collapse), and the discriminator gives no explicit per-word feedback. This report
+focuses on diffusion models.
+
+\section{Detection via Cross-Attention Grounding}
+\label{sec:detection}
+
+\subsection{Capturing cross-attention}
+In each cross-attention layer $l$ of the U-Net, queries come from the image features at latent position $(x,y)$ and
+keys and values come from the $T{=}77$ text-encoder token embeddings. The attention probabilities
+\begin{equation}
+A^{(l)}_{s}(x,y,t) \;=\; \operatorname{softmax}_t\!\left(\frac{q^{(l)}(x,y)\cdot k^{(l)}(t)}{\sqrt{d}}\right),
+\qquad \sum_{t=1}^{T} A^{(l)}_{s}(x,y,t) = 1,
+\end{equation}
+are recorded at every denoising step $s$ for the conditional branch of classifier-free guidance and averaged over
+attention heads. Following Prompt-to-Prompt~\cite{hertz2022p2p}, this is done by replacing the forward pass of every
+attention module with one that routes the probabilities through a store object.
+
+\subsection{Per-token maps}
+We average over the $S$ denoising steps and over the $L$ cross-attention layers at a fixed latent resolution
+($16\times16$ for a $512\times512$ image):
+\begin{equation}
+\bar{A}(x,y,t) \;=\; \frac{1}{S\,L}\sum_{s=1}^{S}\sum_{l=1}^{L} A^{(l)}_{s}(x,y,t).
+\end{equation}
+The map $\bar{A}(\cdot,\cdot,t)$ shows where token $t$ was grounded. For visualisation, each map is divided by its own
+maximum, so brightness is comparable within a map but not across tokens. Misplaced or diffuse maps signal omission,
+attribute and relation errors.
+
+\subsection{The grounding field}
+To measure how much of the image the prompt explains, we sum over the \emph{content tokens} $\content$. These are all
+tokens except the start token \texttt{<|startoftext|>}, which acts as an attention sink and receives most of the
+attention mass, and the end-of-text token that is also used for padding:
+\begin{equation}
+G(x,y) \;=\; \sum_{t\in\content}\bar{A}(x,y,t) \;\in\; [0,1].
+\label{eq:grounding}
+\end{equation}
+$G(x,y)$ is the fraction of attention at $(x,y)$ spent on the prompt's words. Its complement $M(x,y) = 1-G(x,y)$ is
+the ungrounded share. Locations with low $G$ are candidate sites of spurious additions. We summarise $G$ by its mean
+and by the \emph{ungrounded fraction} $\frac{1}{HW}\sum_{x,y}\mathbb{1}[G(x,y)<\tau]$.
+
+\paragraph{Remark: why the sum must exclude some tokens.}
+Because $\bar{A}$ is an average of softmax distributions over all $T$ tokens, $\sum_{t=1}^{T}\bar{A}(x,y,t)=1$
+everywhere. Averaging over \emph{all} tokens therefore gives the constant $1/T$, which carries no spatial information.
+Min-max normalising that constant only amplifies floating-point noise. Restricting the sum to $\content$ is what makes $G$ informative. For the same reason, $G$ is used without
+min-max normalisation: its absolute value is meaningful.
+
+\paragraph{Implementation.}
+Images are generated with Stable Diffusion v1.4 using the pipeline's default PNDM scheduler with 50
+steps, guidance scale 7.5 and seed 8888. Maps are aggregated over the down and up blocks at $16\times16$. Detection is
+a pure post-hoc analysis: it changes neither the weights nor the sampling trajectory.
+
+\section{Qualitative Detection Results}
+\label{sec:results}
+
+Figures~\ref{fig:elephant}--\ref{fig:fire} show the generated images and the per-token maps for three prompts.
+Additional examples are in the accompanying notebook.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[c]{0.2\linewidth}\includegraphics[width=\linewidth]{elephant_eagle.jpg}\end{subfigure}\hfill
+  \begin{subfigure}[c]{0.78\linewidth}\includegraphics[width=\linewidth]{elephant_eagle_attn.jpg}\end{subfigure}
+  \caption{\emph{``An elephant standing on top of a flying eagle.''} \textbf{Object omission and relation error.}
+  \emph{elephant} is sharply grounded, while \emph{eagle} has only a weak, scattered response. The eagle is effectively
+  missing and the relation ``on top of'' is not realised.}
+  \label{fig:elephant}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[c]{0.2\linewidth}\includegraphics[width=\linewidth]{seven_cats.jpg}\end{subfigure}\hfill
+  \begin{subfigure}[c]{0.78\linewidth}\includegraphics[width=\linewidth]{seven_cats_attn.jpg}\end{subfigure}
+  \caption{\emph{``Draw exactly seven cats sitting on a red sofa, no more, no less.''} \textbf{Counting error.} Five
+  cats are generated. The number word receives no localised attention.}
+  \label{fig:cats}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[c]{0.2\linewidth}\includegraphics[width=\linewidth]{green_fire.jpg}\end{subfigure}\hfill
+  \begin{subfigure}[c]{0.78\linewidth}\includegraphics[width=\linewidth]{green_fire_attn.jpg}\end{subfigure}
+  \caption{\emph{``A green-colored fire burning under a blue sky during sunset.''} \textbf{Attribute leakage.}
+  \emph{green} attends to the sky rather than the fire, so the fire is rendered orange and the sky turns green.}
+  \label{fig:fire}
+\end{figure}
+
+The remaining examples in the notebook show the other categories:
+\begin{itemize}
+  \item \textbf{Text rendering.} For a signboard reading ``OPEN ONLY ON SUNDAYS'', the quoted words are split into sub-word tokens with no consistent spatial grounding, and the result is pseudo-text.
+  \item \textbf{Long compositional prompt.} In ``a dragon wearing a tuxedo plays chess against a knight in golden armor, while a waterfall flows in reverse'', \emph{golden} binds to the dragon, the tuxedo is missing, and the waterfall does not flow in reverse.
+  \item \textbf{Rare combination.} In ``an astronaut drinking coconut water on a medieval pirate ship floating in space'', the ship collapses to a wooden seat and the coconut water to a generic mug.
+\end{itemize}
+In each of these examples, the failure is also visible in the attention map of the responsible token.
+This supports cross-attention as a cheap, model-internal diagnostic. Two limitations should be kept in mind. These are
+qualitative observations on a handful of prompts. And attention indicates association, not causation: a token can be
+attended to and still be rendered incorrectly.
+
+\section{Mitigation: A Grounding Loss for LoRA Fine-Tuning}
+\label{sec:mitigation}
+
+\subsection{Objective}
+We turn the grounding field into a training signal. Let $(z_0, c)$ be an image latent and its caption, with
+$z_t=\sqrt{\bar\alpha_t}\,z_0+\sqrt{1-\bar\alpha_t}\,\epsilon$, $\epsilon\sim\mathcal{N}(0,I)$. During the U-Net forward
+pass we record the cross-attention probabilities $A^{(l)}$ of every layer $l$ at latent resolutions $16\times16$ and
+$32\times32$, averaged over heads, and compute the per-layer grounding field
+$G^{(l)}(x,y)=\sum_{t\in\content(c)}A^{(l)}(x,y,t)$. The objective is
+\begin{equation}
+\mathcal{L} \;=\; \underbrace{\big\lVert \epsilon_\theta(z_t,t,c)-\epsilon \big\rVert_2^2}_{\mathcal{L}_{\text{denoise}}}
+\;+\; \lambda\,\underbrace{\frac{1}{L}\sum_{l=1}^{L}\frac{1}{HW}\sum_{x,y}\big(1-G^{(l)}(x,y)\big)}_{\mathcal{L}_{\text{ground}}}.
+\label{eq:loss}
+\end{equation}
+$\mathcal{L}_{\text{ground}}$ is differentiable through the softmax with respect to the query and key projections. It
+pushes attention mass away from the start and padding tokens and onto the caption's words, so that more of the
+generated image is driven by the prompt. Attend-and-Excite~\cite{chefer2023attend} pursues a related goal at
+inference time by optimising latents. Here the goal is instead built into the weights.
+
+\paragraph{Remark: why not mask the prediction?}
+A tempting alternative is to define a mask $M=1-\operatorname{clip}\big(\sum_{t}\operatorname{softmax}_t(A),0,1\big)$
+and penalise $\lVert M\odot\hat{x}_t\rVert_1$, where $\hat{x}_t$ is the U-Net prediction. That formulation fails for
+two reasons. First, the sum of a softmax over all of its tokens is exactly one, so $M\equiv 0$ and the loss vanishes.
+Second, even with a non-trivial mask, penalising the magnitude of the predicted noise contradicts the denoising target,
+which is unit-variance Gaussian noise at every location. Equation~\eqref{eq:loss} avoids both problems because it acts
+on the attention distribution rather than on the prediction.
+
+\subsection{Parameterisation and training setup}
+Only low-rank adapters~\cite{hu2021lora} on the cross-attention projections $W_q$, $W_k$, $W_v$ (the \texttt{attn2}
+modules) are trained. Self-attention, the VAE and the text encoder are frozen. The cross-attention layers control the
+text--image alignment, and LoRA keeps the number of trainable parameters small, which reduces the risk of degrading
+general image quality. Table~\ref{tab:setup} lists the configuration. Because the fused attention kernels do not expose
+attention probabilities, a custom attention processor that computes them explicitly is installed on the
+cross-attention layers. Gradient checkpointing is disabled because it would discard the gradient path through the
+recorded maps.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    Setting & Value \\
+    \midrule
+    Base model & \texttt{CompVis/stable-diffusion-v1-4} \\
+    LoRA targets & \texttt{attn2.to\_q}, \texttt{attn2.to\_k}, \texttt{attn2.to\_v} \\
+    Rank / $\alpha$ / dropout & 4 / 16 / 0.1 \\
+    Grounding-loss weight $\lambda$ & 0.1 \\
+    Attention maps used & $16\times16$ and $32\times32$ layers \\
+    Optimiser & AdamW, lr $=10^{-4}$, weight decay $10^{-2}$, grad-norm clip 1.0 \\
+    Batch & 4, with 4 gradient-accumulation steps (effective 16) \\
+    Precision & fp32 LoRA weights, fp16 autocast, frozen modules in fp16 \\
+    Data & Flickr30k~\cite{young2014flickr30k} pairs at $512\times512$ (1\% subset by default) \\
+    \bottomrule
+  \end{tabular}
+  \caption{Fine-tuning configuration.}
+  \label{tab:setup}
+\end{table}
+
+\subsection{Expected failure modes}
+Captions do not describe every pixel. Backgrounds and incidental objects are rarely mentioned, so driving $G$ towards 1
+everywhere conflicts with the data, and a large $\lambda$ could make the model over-render prompt objects or degrade
+backgrounds. The start-token sink also plays a functional role in Stable Diffusion, and removing too much mass from it
+may hurt image quality. The loss could also be reduced degenerately by spreading one token's attention everywhere. For
+these reasons $\lambda$ is kept small. A natural refinement is to penalise $1-G$ only inside caption-relevant regions,
+or to add the per-token maximum-attention term of Attend-and-Excite to target omissions specifically.
+
+\section{Evaluation Protocol}
+\label{sec:evaluation}
+
+Training to convergence on enough data requires GPU time well beyond a single workstation, and short runs on a small
+subset do not support conclusions either way, so quantitative mitigation results are left to future work. The
+accompanying evaluation notebook implements the following comparison, which is the intended test of the objective:
+\begin{enumerate}
+  \item Generate images for a fixed set of prompts and seeds with the base model, and record the mean grounding and the ungrounded fraction ($\tau=0.5$) of $G$.
+  \item Merge the trained adapter into the U-Net ($W\leftarrow W+\frac{\alpha}{r}BA$) and repeat with identical prompts and seeds.
+  \item Compare the two sets of statistics and inspect the per-token maps side by side.
+\end{enumerate}
+Grounding statistics are proxies and are partly optimised directly by the loss, so improvement on them alone is not
+evidence of reduced hallucination. A convincing evaluation would add (i)~an external prompt-fidelity measure, such as
+scene-graph or VQA-based checking~\cite{qin2024scenegraph}, or human judgements of omissions, attribute errors and
+spurious content; and (ii)~an image-quality measure such as FID on held-out captions, to detect degradation.
+
+\section{Limitations and Future Work}
+
+\begin{itemize}
+  \item \textbf{Mitigation needs extensive fine-tuning.} Demonstrating that the objective reduces hallucination needs substantially more compute than a single workstation: fine-tuning on a much larger set of image--caption pairs for many more steps, plus a sweep over $\lambda$ and the LoRA rank, before the effect on prompt fidelity and image quality can be judged.
+  \item \textbf{Detection is qualitative.} The detection results cover a small number of prompts. Aggregate statistics over a benchmark, and agreement with human hallucination labels, are needed to quantify detection accuracy.
+  \item \textbf{Attention is not attribution.} Low attention correlates with, but does not prove, a hallucinated region. Combining attention grounding with sampling-variance signals~\cite{aithal2024modeinterp} is a promising direction.
+  \item \textbf{Structured noise.} We also considered drawing the forward-process noise as a function of intermediate features instead of i.i.d.\ Gaussian noise. This breaks the Gaussian assumptions on which the DDPM training objective and samplers rely~\cite{ho2020ddpm}, so it would require re-deriving both. It is left as an idea, not a proposal.
+\end{itemize}
+
+\section{Conclusion}
+
+Cross-attention maps of a T2I diffusion model provide a cheap, annotation-free view of which parts of a prompt shaped
+which parts of an image. Aggregated per token, they localise omissions, attribute leakage, counting failures,
+text-rendering failures and the collapse of rare combinations in Stable Diffusion v1.4. Summed over content tokens,
+they yield a grounding field that can be measured and also used as a training signal. We formulate a grounding loss
+for LoRA fine-tuning of the cross-attention projections and explain why masking the prediction instead would fail.
+Measuring whether this objective reduces hallucination without harming image quality is the next step.
+
+\begin{thebibliography}{99}\small
+
+\bibitem{aithal2024modeinterp}
+Aithal et al.
+\newblock Understanding hallucinations in diffusion models through mode interpolation.
+\newblock arXiv:2406.09358, 2024.
+
+\bibitem{chefer2023attend}
+H.~Chefer et al.
+\newblock Attend-and-Excite: Attention-based semantic guidance for text-to-image diffusion models.
+\newblock arXiv:2301.13826, 2023.
+
+\bibitem{hertz2022p2p}
+A.~Hertz et al.
+\newblock Prompt-to-Prompt image editing with cross attention control.
+\newblock arXiv:2208.01626, 2022.
+
+\bibitem{ho2020ddpm}
+J.~Ho, A.~Jain, and P.~Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock arXiv:2006.11239, 2020.
+
+\bibitem{ho2022cfg}
+J.~Ho and T.~Salimans.
+\newblock Classifier-free diffusion guidance.
+\newblock arXiv:2207.12598, 2022.
+
+\bibitem{hu2021lora}
+E.~J. Hu et al.
+\newblock LoRA: Low-rank adaptation of large language models.
+\newblock arXiv:2106.09685, 2021.
+
+\bibitem{lim2024factual}
+Lim et al.
+\newblock Addressing image hallucination in text-to-image generation through factual image retrieval.
+\newblock arXiv:2407.10683, 2024.
+
+\bibitem{maleki2024misnomer}
+N.~Maleki et al.
+\newblock AI hallucinations: A misnomer worth clarifying.
+\newblock arXiv:2401.06796, 2024.
+
+\bibitem{qin2024scenegraph}
+Qin et al.
+\newblock Evaluating hallucination in text-to-image diffusion models with scene-graph based question-answering agent.
+\newblock arXiv:2412.05722, 2024.
+
+\bibitem{rombach2022ldm}
+R.~Rombach et al.
+\newblock High-resolution image synthesis with latent diffusion models.
+\newblock arXiv:2112.10752, 2021.
+
+\bibitem{tang2022daam}
+R.~Tang et al.
+\newblock What the DAAM: Interpreting Stable Diffusion using cross attention.
+\newblock arXiv:2210.04885, 2022.
+
+\bibitem{young2014flickr30k}
+P.~Young, A.~Lai, M.~Hodosh, and J.~Hockenmaier.
+\newblock From image descriptions to visual denotations: New similarity metrics for semantic inference over event descriptions.
+\newblock \emph{Transactions of the ACL}, 2:67--78, 2014.
+
+\end{thebibliography}
+
+\end{document}
